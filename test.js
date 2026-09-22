@@ -397,6 +397,25 @@ await h.stop();
   await custom.stop();
 }
 
+// A scheduler that invokes the same callback twice concurrently must not poll
+// or announce twice. The callback token handles repeated delivery after the
+// first invocation has completed; the in-flight guard handles overlap.
+{
+  const duplicate = createTestHarness(register, { permissions, locales, config });
+  duplicate.net.mock(USAGE_URL, { json: contract({ claude5h: 12, claude7d: 1, codex7d: 3 }) });
+  await duplicate.start();
+  duplicate.net.mock(USAGE_URL, { json: contract({ claude5h: 80, claude7d: 1, codex7d: 3 }) });
+  const poll = duplicate.calls.schedules.get("poll");
+  assert.ok(poll, "duplicate callback test needs the poll schedule");
+  await Promise.all([poll.handler(), poll.handler()]);
+  assert.equal(duplicate.calls.speak.length, 2, "a duplicate poll callback produces one threshold alert");
+  assert.equal(duplicate.calls.storage.get("band:claude:five_hour"), 2, "one callback checkpoints the crossing");
+  await poll.handler();
+  assert.equal(duplicate.calls.speak.length, 2, "a callback replay after completion remains ignored");
+  duplicate.expectNoErrors();
+  await duplicate.stop();
+}
+
 // --- (d) Offline / thrown fetch sets warning status and does not speak -------
 
 const offline = createTestHarness(register, { permissions, locales, config });

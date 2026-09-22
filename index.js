@@ -361,6 +361,9 @@ let pollGeneration = 0;
 let retryTimer = null;
 let retryToken = 0;
 let scheduleInFlightGeneration = null;
+let pollInFlightGeneration = null;
+let nextPollCallbackToken = 0;
+let consumedPollCallbackToken = 0;
 let lastPollDelayMs = DEFAULT_POLL_DELAY_MS;
 
 function isPollActive(generation) {
@@ -403,7 +406,8 @@ async function schedulePoll(ctx, greeted, generation) {
     }
     if (!isPollActive(generation)) return;
     try {
-      await ctx.schedule.once(POLL_ID, delayMs, () => pollLoop(ctx, greeted, generation));
+      const callbackToken = ++nextPollCallbackToken;
+      await ctx.schedule.once(POLL_ID, delayMs, () => pollLoop(ctx, greeted, generation, callbackToken));
       if (isPollActive(generation)) clearRetryTimer();
     } catch (error) {
       await logFailure(ctx, "schedule-error", {
@@ -420,17 +424,24 @@ async function schedulePoll(ctx, greeted, generation) {
 // our own faster loop with ctx.schedule.once() (min 1ms), re-arming each cycle.
 // `greeted` tracks whether the informative summary has been spoken yet; until it
 // has (e.g. the monitor was offline at enable), every tick runs as the greeting.
-async function pollLoop(ctx, greeted, generation) {
-  if (!isPollActive(generation)) return;
-  let greetedNow = greeted;
+async function pollLoop(ctx, greeted, generation, callbackToken) {
+  if (!isPollActive(generation) || callbackToken <= consumedPollCallbackToken) return;
+  consumedPollCallbackToken = callbackToken;
+  if (pollInFlightGeneration === generation) return;
+  pollInFlightGeneration = generation;
   try {
-    greetedNow = ((await tick(ctx, { first: !greeted })) === true) || greeted;
-  } catch (error) {
-    await logFailure(ctx, "poll-error", {
-      reason: error instanceof Error ? error.message : String(error),
-    });
+    let greetedNow = greeted;
+    try {
+      greetedNow = ((await tick(ctx, { first: !greeted })) === true) || greeted;
+    } catch (error) {
+      await logFailure(ctx, "poll-error", {
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+    await schedulePoll(ctx, greetedNow, generation);
+  } finally {
+    if (pollInFlightGeneration === generation) pollInFlightGeneration = null;
   }
-  await schedulePoll(ctx, greetedNow, generation);
 }
 
 export function register(OpenPetsPlugin) {
