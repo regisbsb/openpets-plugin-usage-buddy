@@ -465,6 +465,51 @@ await h.stop();
   await h.stop();
 }
 
+// A failed initial alert must follow the current reading after a reset.
+{
+  const h = createTestHarness(register, { permissions, locales, config });
+  const speak = h.ctx.pet.speak;
+  let calls = 0;
+  h.ctx.pet.speak = async (...args) => {
+    calls += 1;
+    if (calls === 2) throw new Error("speech unavailable");
+    return speak(...args);
+  };
+  h.net.mock(USAGE_URL, { json: contract({ claude5h: 100, claude7d: 1, codex7d: 3 }) });
+  await h.start();
+  assert.equal(h.calls.speak.length, 1, "only the summary is delivered");
+  h.net.mock(USAGE_URL, { json: contract({ claude5h: 5, claude7d: 1, codex7d: 3 }) });
+  await h.clock.advance("60s");
+  assert.equal(h.calls.storage.get("band:claude:five_hour"), 0, "reset records band zero");
+  h.net.mock(USAGE_URL, { json: contract({ claude5h: 55, claude7d: 1, codex7d: 3 }) });
+  await h.clock.advance("60s");
+  assert.equal(h.calls.speak.length, 2, "the new crossing is delivered once");
+  assert.match(h.calls.speak[1], /55% 5h/, "the alert uses the current reading");
+  await h.clock.advance("60s");
+  assert.equal(h.calls.speak.length, 2, "neither summary nor old warning repeats");
+  await h.stop();
+}
+
+// A recovered initial alert uses the current band without announcing it twice.
+{
+  const h = createTestHarness(register, { permissions, locales, config });
+  const speak = h.ctx.pet.speak;
+  let calls = 0;
+  h.ctx.pet.speak = async (...args) => {
+    calls += 1;
+    if (calls === 2) throw new Error("speech unavailable");
+    return speak(...args);
+  };
+  h.net.mock(USAGE_URL, { json: contract({ claude5h: 80, claude7d: 1, codex7d: 3 }) });
+  await h.start();
+  h.net.mock(USAGE_URL, { json: contract({ claude5h: 95, claude7d: 1, codex7d: 3 }) });
+  await h.clock.advance("60s");
+  assert.equal(h.calls.speak.length, 2, "the recovered alert is delivered once");
+  assert.match(h.calls.speak[1], /95% 5h/, "the recovered alert uses the current reading");
+  await h.clock.advance("60s");
+  assert.equal(h.calls.speak.length, 2, "the recovered band is already recorded");
+  await h.stop();
+}
 // --- (d) Offline / thrown fetch sets warning status and does not speak -------
 
 const offline = createTestHarness(register, { permissions, locales, config });

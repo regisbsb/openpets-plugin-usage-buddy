@@ -326,15 +326,22 @@ export async function tick(ctx, { state = newRunState() } = {}) {
   }
 
   if (state.initialAlert) {
-    const entry = state.initialAlert;
-    try {
-      await announce(ctx, entry, thresholds);
+    const initial = state.initialAlert;
+    const entry = entries.find((candidate) =>
+      candidate.providerId === initial.providerId && candidate.key === initial.key);
+    if (entry && entry.pct < ALERT_PCT) {
       state.initialAlert = null;
-    } catch (error) {
-      await logFailure(ctx, "alert-error", {
-        providerId: entry.providerId, window: entry.key,
-        reason: error instanceof Error ? error.message : String(error),
-      });
+    } else if (entry) {
+      try {
+        await announce(ctx, entry, thresholds);
+        state.pending.set(storageKey(entry.providerId, entry.key), bandFor(entry.pct, thresholds));
+        state.initialAlert = null;
+      } catch (error) {
+        await logFailure(ctx, "alert-error", {
+          providerId: entry.providerId, window: entry.key,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
   }
 
