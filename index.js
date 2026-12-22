@@ -234,16 +234,6 @@ async function fetchSnapshot(ctx, port) {
   }
 }
 
-// Persist the current band for every selected provider/window. Used to seed on
-// the greeting run and to keep every window's stored band fresh on later ticks.
-async function persistBands(ctx, snapshot, providerFilter, thresholds, hidden = [], excluded = new Set()) {
-  for (const entry of usageEntries(snapshot, providerFilter, hidden)) {
-    const key = storageKey(entry.providerId, entry.key);
-    if (excluded.has(key)) continue;
-    await ctx.storage.set(key, bandFor(entry.pct, thresholds));
-  }
-}
-
 // Utilization at or above this is worth an unprompted alert on sight (the
 // warning/error bands), even on the greeting tick.
 const ALERT_PCT = 75;
@@ -281,16 +271,32 @@ async function log(ctx, event, data) {
   }
 }
 
-// Returns true when a usable snapshot was read (so the caller knows the greeting
-// happened), false when the monitor is offline.
-export async function tick(ctx, { first = false } = {}) {
+// Keep speech delivery and storage checkpoints separate for the lifetime of a run.
+function newRunState() {
+  return { greeted: false, initialized: false, initialAlert: null, pending: new Map() };
+}
+
+async function checkpoint(ctx, state, key, band) {
+  state.pending.set(key, band);
+  try {
+    await ctx.storage.set(key, band);
+    state.pending.delete(key);
+  } catch (error) {
+    await logFailure(ctx, "band-write-error", {
+      key, reason: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+// Returns true when a usable snapshot was read, false when the monitor is offline.
+export async function tick(ctx, { state = newRunState() } = {}) {
   const config = normalizeConfig(await ctx.config.get());
   lastPollDelayMs = config.pollSeconds * 1000;
   const snapshot = await fetchSnapshot(ctx, config.port);
 
   if (!snapshot || isOffline(snapshot, config.providerFilter)) {
     await ctx.status.set({ text: ctx.t("status.offline"), tone: "warning" });
-    await log(ctx, "offline", { first });
+    await log(ctx, "offline", {});
     return false;
   }
 
@@ -306,27 +312,49 @@ export async function tick(ctx, { first = false } = {}) {
     await ctx.status.set({ text: summary, tone });
   }
 
-  const nextBand = top ? bandFor(top.pct, thresholds) : 0;
-
-  if (first) {
-    await ctx.pet.speak(summary);
-    // If usage is already elevated at enable, warn right away. The greeting
-    // seeds bands, so a steady-high reading would otherwise never cross upward
-    // and never alert.
-    const alerted = !!(top && top.pct >= ALERT_PCT);
-    if (alerted) {
-      await announce(ctx, top, thresholds);
+  if (!state.initialized) {
+    state.initialized = true;
+    state.initialAlert = top && top.pct >= ALERT_PCT ? top : null;
+    for (const entry of entries) {
+      state.pending.set(storageKey(entry.providerId, entry.key), bandFor(entry.pct, thresholds));
     }
-    await persistBands(ctx, snapshot, config.providerFilter, thresholds, hidden);
-    await log(ctx, "greeting", { top: top && top.key, pct: maxPct, band: nextBand, alerted });
-    return true;
+  }
+
+  if (!state.greeted) {
+    await ctx.pet.speak(summary);
+    state.greeted = true;
+  }
+
+  if (state.initialAlert) {
+    const entry = state.initialAlert;
+    try {
+      await announce(ctx, entry, thresholds);
+      state.initialAlert = null;
+    } catch (error) {
+      await logFailure(ctx, "alert-error", {
+        providerId: entry.providerId, window: entry.key,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   const crossedEntries = [];
+  const readable = [];
   for (const entry of entries) {
-    const previous = await ctx.storage.get(storageKey(entry.providerId, entry.key));
-    if (typeof previous === "number" && bandFor(entry.pct, thresholds) > previous) {
-      crossedEntries.push(entry);
+    const key = storageKey(entry.providerId, entry.key);
+    try {
+      const previous = state.pending.has(key) ? state.pending.get(key) : await ctx.storage.get(key);
+      readable.push(entry);
+      if (typeof previous === "number" && bandFor(entry.pct, thresholds) > previous) {
+        // Do not repeat an initial warning that still needs to be spoken.
+        if (state.initialAlert && storageKey(state.initialAlert.providerId, state.initialAlert.key) === key) continue;
+        crossedEntries.push(entry);
+      }
+    } catch (error) {
+      await logFailure(ctx, "band-read-error", {
+        providerId: entry.providerId, window: entry.key,
+        reason: error instanceof Error ? error.message : String(error),
+      });
     }
   }
   crossedEntries.sort((left, right) => right.pct - left.pct);
@@ -335,19 +363,22 @@ export async function tick(ctx, { first = false } = {}) {
     const key = storageKey(entry.providerId, entry.key);
     try {
       await announce(ctx, entry, thresholds);
-      await ctx.storage.set(key, bandFor(entry.pct, thresholds));
+      await checkpoint(ctx, state, key, bandFor(entry.pct, thresholds));
     } catch (error) {
       await logFailure(ctx, "alert-error", {
-        providerId: entry.providerId,
-        window: entry.key,
+        providerId: entry.providerId, window: entry.key,
         reason: error instanceof Error ? error.message : String(error),
       });
     }
   }
-  const crossed = crossedEntries.length > 0;
 
-  await persistBands(ctx, snapshot, config.providerFilter, thresholds, hidden, crossedKeys);
-  await log(ctx, "tick", { top: top && top.key, pct: maxPct, band: nextBand, crossed });
+  for (const entry of readable) {
+    const key = storageKey(entry.providerId, entry.key);
+    if (crossedKeys.has(key)) continue;
+    if (state.initialAlert && storageKey(state.initialAlert.providerId, state.initialAlert.key) === key) continue;
+    await checkpoint(ctx, state, key, bandFor(entry.pct, thresholds));
+  }
+  await log(ctx, "tick", { top: top && top.key, pct: maxPct, band: bandFor(maxPct, thresholds), crossed: crossedEntries.length > 0 });
   return true;
 }
 
@@ -378,19 +409,19 @@ function clearRetryTimer() {
   }
 }
 
-function armRetry(ctx, greeted, generation) {
+function armRetry(ctx, state, generation) {
   if (!isPollActive(generation) || retryTimer !== null) return;
   const token = ++retryToken;
   const timer = setTimeout(() => {
     if (retryTimer !== timer) return;
     retryTimer = null;
     if (!isPollActive(generation) || token !== retryToken) return;
-    void schedulePoll(ctx, greeted, generation);
+    void schedulePoll(ctx, state, generation);
   }, SCHEDULE_RETRY_DELAY_MS);
   retryTimer = timer;
 }
 
-async function schedulePoll(ctx, greeted, generation) {
+async function schedulePoll(ctx, state, generation) {
   if (!isPollActive(generation) || scheduleInFlightGeneration === generation) return;
   scheduleInFlightGeneration = generation;
   try {
@@ -407,13 +438,13 @@ async function schedulePoll(ctx, greeted, generation) {
     if (!isPollActive(generation)) return;
     try {
       const callbackToken = ++nextPollCallbackToken;
-      await ctx.schedule.once(POLL_ID, delayMs, () => pollLoop(ctx, greeted, generation, callbackToken));
+      await ctx.schedule.once(POLL_ID, delayMs, () => pollLoop(ctx, state, generation, callbackToken));
       if (isPollActive(generation)) clearRetryTimer();
     } catch (error) {
       await logFailure(ctx, "schedule-error", {
         reason: error instanceof Error ? error.message : String(error),
       });
-      armRetry(ctx, greeted, generation);
+      armRetry(ctx, state, generation);
     }
   } finally {
     if (scheduleInFlightGeneration === generation) scheduleInFlightGeneration = null;
@@ -422,23 +453,21 @@ async function schedulePoll(ctx, greeted, generation) {
 
 // The host caps ctx.schedule.every() at a 10-minute minimum interval, so we run
 // our own faster loop with ctx.schedule.once() (min 1ms), re-arming each cycle.
-// `greeted` tracks whether the informative summary has been spoken yet; until it
-// has (e.g. the monitor was offline at enable), every tick runs as the greeting.
-async function pollLoop(ctx, greeted, generation, callbackToken) {
+// Run state keeps successful speech separate from storage retries.
+async function pollLoop(ctx, state, generation, callbackToken) {
   if (!isPollActive(generation) || callbackToken <= consumedPollCallbackToken) return;
   consumedPollCallbackToken = callbackToken;
   if (pollInFlightGeneration === generation) return;
   pollInFlightGeneration = generation;
   try {
-    let greetedNow = greeted;
     try {
-      greetedNow = ((await tick(ctx, { first: !greeted })) === true) || greeted;
+      await tick(ctx, { state });
     } catch (error) {
       await logFailure(ctx, "poll-error", {
         reason: error instanceof Error ? error.message : String(error),
       });
     }
-    await schedulePoll(ctx, greetedNow, generation);
+    await schedulePoll(ctx, state, generation);
   } finally {
     if (pollInFlightGeneration === generation) pollInFlightGeneration = null;
   }
@@ -490,15 +519,15 @@ export function register(OpenPetsPlugin) {
         },
       );
 
-      let greeted = false;
+      const state = newRunState();
       try {
-        greeted = (await tick(ctx, { first: true })) === true;
+        await tick(ctx, { state });
       } catch (error) {
         await logFailure(ctx, "poll-error", {
           reason: error instanceof Error ? error.message : String(error),
         });
       }
-      await schedulePoll(ctx, greeted, generation);
+      await schedulePoll(ctx, state, generation);
     },
 
     async stop(ctx) {

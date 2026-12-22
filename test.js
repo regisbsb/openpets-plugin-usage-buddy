@@ -410,10 +410,59 @@ await h.stop();
   await Promise.all([poll.handler(), poll.handler()]);
   assert.equal(duplicate.calls.speak.length, 2, "a duplicate poll callback produces one threshold alert");
   assert.equal(duplicate.calls.storage.get("band:claude:five_hour"), 2, "one callback checkpoints the crossing");
+  const fetchesBeforeReplay = duplicate.calls.netCalls.length;
+  const nextHandler = duplicate.calls.schedules.get("poll").handler;
   await poll.handler();
+  assert.equal(duplicate.calls.netCalls.length, fetchesBeforeReplay, "replay does not fetch again");
+  assert.equal(duplicate.calls.schedules.get("poll").handler, nextHandler, "replay leaves the next poll intact");
   assert.equal(duplicate.calls.speak.length, 2, "a callback replay after completion remains ignored");
   duplicate.expectNoErrors();
   await duplicate.stop();
+}
+
+// Failed checkpoints must not replay delivered speech, including on startup.
+{
+  const h = createTestHarness(register, { permissions, locales, config });
+  h.net.mock(USAGE_URL, { json: contract({ claude5h: 80, claude7d: 1, codex7d: 3 }) });
+  const set = h.ctx.storage.set;
+  let failWrites = true;
+  h.ctx.storage.set = async (...args) => {
+    if (failWrites) throw new Error("storage unavailable");
+    return set(...args);
+  };
+  await h.start();
+  assert.equal(h.calls.speak.length, 2);
+  await h.clock.advance("60s");
+  assert.equal(h.calls.speak.length, 2, "greeting and initial warning are not repeated");
+  h.net.mock(USAGE_URL, { json: contract({ claude5h: 95, claude7d: 1, codex7d: 3 }) });
+  await h.clock.advance("60s");
+  assert.equal(h.calls.speak.length, 3, "a new crossing is still delivered");
+  await h.clock.advance("60s");
+  assert.equal(h.calls.speak.length, 3, "failed crossing checkpoint does not replay speech");
+  failWrites = false;
+  await h.clock.advance("60s");
+  assert.equal(h.calls.storage.get("band:claude:five_hour"), 3, "pending checkpoint is retried");
+  await h.stop();
+}
+
+// An unreadable window must not suppress a different window's crossing or be overwritten.
+{
+  const h = createTestHarness(register, { permissions, locales, config });
+  h.net.mock(USAGE_URL, { json: contract({ claude5h: 12, claude7d: 1, codex7d: 3 }) });
+  await h.start();
+  const get = h.ctx.storage.get;
+  h.ctx.storage.get = async (key) => {
+    if (key === "band:codex:seven_day") throw new Error("read unavailable");
+    return get(key);
+  };
+  h.net.mock(USAGE_URL, { json: contract({ claude5h: 90, claude7d: 1, codex7d: 80 }) });
+  await h.clock.advance("60s");
+  assert.equal(h.calls.speak.length, 2, "read failure does not suppress Claude's crossing");
+  assert.equal(h.calls.storage.get("band:codex:seven_day"), 0, "unreadable band is preserved");
+  h.ctx.storage.get = get;
+  await h.clock.advance("60s");
+  assert.equal(h.calls.speak.length, 3, "the unreadable crossing is retried");
+  await h.stop();
 }
 
 // --- (d) Offline / thrown fetch sets warning status and does not speak -------
