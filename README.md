@@ -26,6 +26,9 @@ The pet:
   (e.g. `Claude, ai ai ai — running low mate! (91% 5h)`).
 - Tracks **both providers**; the mood follows whichever window is closest to its limit.
 - Shows the current summary in the Plugins-window **status line** every poll.
+- Tracks each visible provider window independently. If one alert delivery fails,
+  that window remains eligible for recovery while other crossings continue; a
+  failed reaction never replays speech that was already delivered.
 
 Because the OpenPets host caps recurring `schedule.every` timers at a 10-minute
 minimum, Usage Buddy runs its own faster loop with `schedule.once`
@@ -41,7 +44,7 @@ minimum, Usage Buddy runs its own faster loop with `schedule.once`
 | Setting | Default | Notes |
 |---|---|---|
 | `pollSeconds` | `60` | How often to read the endpoint. Minimum 15. |
-| `port` | `45455` | Must match the companion app. Only applies to **local/dev (Load Folder) installs** — a catalog-installed package can reach only its declared host, so changing it also requires editing `network.hosts` in `openpets.plugin.json` to `127.0.0.1:<port>`. |
+| `port` | `45455` | Must be an integer from 1–65535 and match the companion app. Only applies to **local/dev (Load Folder) installs** — a catalog-installed package can reach only its exact declared host and port, so changing it also requires editing `network.hosts` in `openpets.plugin.json` to `127.0.0.1:<port>` and re-approving that permission. |
 | `providerFilter` | `both` | `both`, `claude`, or `codex`. |
 | `thresholds` | `50,75,90,100` | Comma-separated band boundaries (%). |
 | `quietStatus` | `false` | Only update the status line on warning/error tones. |
@@ -54,7 +57,8 @@ minimum, Usage Buddy runs its own faster loop with `schedule.once`
 - `status` — the Plugins-window status line.
 - `schedule` — the polling loop.
 - `network`, `network:local` — fetch the declared loopback endpoint. The exact
-  host is declared under `network.hosts` (`127.0.0.1:45455`).
+  host and port are declared under `network.hosts` (`127.0.0.1:45455`); the
+  configurable port is bounded to 1–65535.
 - `storage` — remember each window's alert band so it only warns on upward crossings.
 
 ## Files
